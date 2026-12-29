@@ -1,5 +1,6 @@
 import { serveInProcessCli } from "../../support/cli/serveInProcessCli.js";
 import { noProviderEffects } from "../../fixtures/analysisExecution.js";
+import { expectCliEvidence } from "../../support/cli/expectCliEvidence.js";
 import { createCommandCli } from "../../support/cli/commandCli.js";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -104,7 +105,7 @@ const traceCli = async () => {
   );
   return async (options: readonly string[]) =>
     nativeValueTraceSchema.parse(
-      parseEvidence((await run(options)).output).normalized_result,
+      expectCliEvidence((await run(options)).output).normalized_result,
     );
 };
 
