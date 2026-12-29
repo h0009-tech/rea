@@ -18,8 +18,31 @@ export const LUA_BYTECODE_FORMAT = "lua-bytecode";
 const SIGNATURE = [0x1b, 0x4c, 0x75, 0x61] as const;
 const LUAJIT_SIGNATURE = [0x1b, 0x4c, 0x4a] as const;
 export const LUA_BYTECODE_RECOGNITION_BYTES = SIGNATURE.length;
+const COMMENT_LINE = 0x23;
+const LINE_FEED = 0x0a;
 const LUAC_DATA = [0x19, 0x93, 0x0d, 0x0a, 0x1a, 0x0a] as const;
 const LUAC_INT = 0x5678n;
+const LNUM_INTEGER_BYTES = 4;
+const LNUM_INTEGER_TAG = 9;
+const FINAL_RETURN_OPERANDS = 0x0080_0000;
+const LUA_51_OPCODES = 38;
+const LUA_51_OPCODE_ORDERS = {
+  standard: {
+    constant: [1, 5, 7],
+    jump: [22, 31, 32],
+    closure: 36,
+    setList: 34,
+    return: 30,
+  },
+  "tp-link-archer": {
+    constant: [8, 1, 2],
+    jump: [24, 28, 29],
+    closure: 33,
+    setList: 31,
+    return: 35,
+  },
+} as const;
+type KnownOpcodeOrder = keyof typeof LUA_51_OPCODE_ORDERS;
 const LUAC_NUM_BITS = 0x4077_2800_0000_0000n; // 370.5 as an IEEE 754 double
 
 const LUAJIT_F_BE = 0x01;
@@ -58,16 +81,19 @@ export type LuaVersion = (typeof VERSIONS)[keyof typeof VERSIONS];
 export type LuaJitVersion =
   (typeof LUAJIT_VERSIONS)[keyof typeof LUAJIT_VERSIONS];
 
-const hasPucLuaHeader = (prefix: Uint8Array): boolean =>
-  prefix.length >= SIGNATURE.length &&
-  SIGNATURE.every((byte, index) => prefix[index] === byte);
+const pucLuaChunkOffset = (prefix: Uint8Array): number | null => {
+  const start = prefix[0] === COMMENT_LINE ? prefix.indexOf(LINE_FEED) + 1 : 0;
+  return SIGNATURE.every((byte, index) => prefix[start + index] === byte)
+    ? start
+    : null;
+};
 
 const hasLuaJitHeader = (prefix: Uint8Array): boolean =>
   prefix.length >= LUAJIT_SIGNATURE.length &&
   LUAJIT_SIGNATURE.every((byte, index) => prefix[index] === byte);
 
 export const hasLuaBytecodeHeader = (prefix: Uint8Array): boolean =>
-  hasPucLuaHeader(prefix) || hasLuaJitHeader(prefix);
+  pucLuaChunkOffset(prefix) !== null || hasLuaJitHeader(prefix);
 
 const sizesSchema = z.strictObject({
   int: uint8.nullable(),
@@ -108,11 +134,15 @@ export const luaBytecodeMetadataSchema = z.strictObject({
   version_byte: uint8,
   format_byte: uint8.nullable(),
   endianness: z.enum(["little", "big"]),
+  chunk_offset: offset.exactOptional(),
   header_bytes: offset,
   sizes: sizesSchema,
   checks: checksSchema,
   integral_numbers: z.boolean().nullable(),
   main_upvalues: uint8.nullable(),
+  opcode_order: z
+    .enum(["standard", "tp-link-archer", "unknown"])
+    .exactOptional(),
   prototype_count: offset,
   max_depth: offset.nullable(),
   source: z.string().nullable(),
@@ -279,6 +309,7 @@ interface HeaderFacts {
   readonly metadata: Omit<
     LuaBytecodeMetadata,
     | "main_upvalues"
+    | "opcode_order"
     | "prototype_count"
     | "max_depth"
     | "source"
@@ -286,6 +317,7 @@ interface HeaderFacts {
     | "luajit"
   > & { readonly version: LuaVersion };
   readonly sizeT: number;
+  readonly prototypeOffset: number;
 }
 
 const dataCheck = (cursor: ChunkCursor): boolean => {
@@ -322,7 +354,7 @@ const assertDeclaredSizes = (
       `Lua ${version} chunk declares sizeof(lua_Number) ${String(sizes.number)}; only 8-byte numbers are decoded`,
       { offset: at("number"), field: "sizes.number", undecodedContent: true },
     );
-  if (sizes.integer !== null && sizes.integer !== 8)
+  if (sizes.integer !== null && version !== "5.1" && sizes.integer !== 8)
     throw unsupportedInput(
       LUA_BYTECODE_FORMAT,
       `Lua ${version} chunk declares sizeof(lua_Integer) ${String(sizes.integer)}; only 8-byte integers are decoded`,
@@ -351,13 +383,14 @@ const assertDeclaredSizes = (
 };
 
 const parseHeader = (bytes: Uint8Array): HeaderFacts => {
-  if (!hasPucLuaHeader(bytes))
+  const start = pucLuaChunkOffset(bytes);
+  if (start === null)
     throw unrecognizedInput(
       LUA_BYTECODE_FORMAT,
       "the bytes do not start with the Lua signature",
       { offset: 0, field: "signature" },
     );
-  const versionOffset = SIGNATURE.length;
+  const versionOffset = start + SIGNATURE.length;
   const versionByte = bytes[versionOffset];
   if (versionByte === undefined)
     throw truncatedInput(
@@ -381,43 +414,51 @@ const parseHeader = (bytes: Uint8Array): HeaderFacts => {
       `Lua bytecode version byte ${hex(versionByte)} is not 5.1-5.4`,
       { offset: versionOffset, field: "version" },
     );
-  const formatByte = bytes[5];
+  const formatOffset = versionOffset + 1;
+  const endiannessOffset = formatOffset + 1;
+  const formatByte = bytes[formatOffset];
   if (formatByte === undefined)
     throw truncatedInput(
       LUA_BYTECODE_FORMAT,
       "Lua chunk format byte is missing",
       {
-        offset: 5,
+        offset: formatOffset,
         field: "format",
-        extent: { availableBytes: bytes.length, requiredBytes: 6 },
+        extent: {
+          availableBytes: bytes.length,
+          requiredBytes: formatOffset + 1,
+        },
       },
     );
   if (formatByte !== 0)
     throw malformedInput(
       LUA_BYTECODE_FORMAT,
       `Lua chunk format ${hex(formatByte)} is not the official format 0x00`,
-      { offset: 5, field: "format" },
+      { offset: formatOffset, field: "format" },
     );
   const early = version === "5.1" || version === "5.2";
-  const declared = early ? bytes[6] : undefined;
+  const declared = early ? bytes[endiannessOffset] : undefined;
   if (declared === undefined && early)
     throw truncatedInput(
       LUA_BYTECODE_FORMAT,
       "Lua chunk endianness byte is missing",
       {
-        offset: 6,
+        offset: endiannessOffset,
         field: "endianness",
-        extent: { availableBytes: bytes.length, requiredBytes: 7 },
+        extent: {
+          availableBytes: bytes.length,
+          requiredBytes: endiannessOffset + 1,
+        },
       },
     );
   if (declared !== undefined && declared !== 0 && declared !== 1)
     throw malformedInput(
       LUA_BYTECODE_FORMAT,
       `Lua chunk endianness byte ${hex(declared)} is not 0 or 1`,
-      { offset: 6, field: "endianness" },
+      { offset: endiannessOffset, field: "endianness" },
     );
   const cursor = new ChunkCursor(bytes, declared !== 0);
-  cursor.at = early ? 7 : 6;
+  cursor.at = early ? endiannessOffset + 1 : formatOffset + 1;
 
   const sizeOffsets = new Map<string, number>();
   const readSize = (field: keyof LuaBytecodeSizes): number => {
@@ -444,7 +485,21 @@ const parseHeader = (bytes: Uint8Array): HeaderFacts => {
     sizes.instruction = readSize("instruction");
     sizes.number = readSize("number");
     sizeOffsets.set("integral_numbers", cursor.at);
-    integralNumbers = cursor.byte("integral_numbers") !== 0;
+    const integral = cursor.byte("integral_numbers");
+    if (version === "5.1" && integral > 1 && integral !== LNUM_INTEGER_BYTES)
+      throw unsupportedInput(
+        LUA_BYTECODE_FORMAT,
+        `Lua 5.1 chunk byte ${hex(integral)} at offset ${String(cursor.at - 1)} is neither the integral lua_Number flag (0 or 1) nor the ${String(LNUM_INTEGER_BYTES)}-byte lua_Integer width of the LNUM patch`,
+        {
+          offset: cursor.at - 1,
+          field: "integral_numbers",
+          undecodedContent: true,
+        },
+      );
+    if (version === "5.1" && integral === LNUM_INTEGER_BYTES) {
+      sizes.integer = integral;
+      integralNumbers = false;
+    } else integralNumbers = integral !== 0;
     if (version === "5.2") checks = { ...checks, data: dataCheck(cursor) };
   } else {
     checks = { ...checks, data: dataCheck(cursor) };
@@ -458,6 +513,9 @@ const parseHeader = (bytes: Uint8Array): HeaderFacts => {
   }
   assertDeclaredSizes(version, sizes, integralNumbers, sizeOffsets);
 
+  const dataOffset = early
+    ? sizeOffsets.get("integral_numbers")! + 1
+    : formatOffset + 1;
   let little = declared !== 0;
   if (!early) {
     const at = cursor.at;
@@ -478,16 +536,14 @@ const parseHeader = (bytes: Uint8Array): HeaderFacts => {
       number: readUint64At(bytes, numAt, little) === LUAC_NUM_BITS,
     };
   }
-  const headerBytes = cursor.at;
-  const resolved = new ChunkCursor(bytes, little);
-  resolved.at = headerBytes;
+  const prototypeOffset = cursor.at;
 
   const sizeT = sizes.size_t ?? 8;
   if (checks.data === false)
     throw malformedInput(
       LUA_BYTECODE_FORMAT,
       "Lua chunk LUAC_DATA does not match the six conversion-check bytes",
-      { offset: early ? 12 : 6, field: "LUAC_DATA" },
+      { offset: dataOffset, field: "LUAC_DATA" },
     );
 
   return {
@@ -497,12 +553,14 @@ const parseHeader = (bytes: Uint8Array): HeaderFacts => {
       version_byte: versionByte,
       format_byte: formatByte,
       endianness: little ? "little" : "big",
-      header_bytes: headerBytes,
+      ...(start === 0 ? {} : { chunk_offset: start }),
+      header_bytes: prototypeOffset - start,
       sizes,
       checks,
       integral_numbers: integralNumbers,
     },
     sizeT,
+    prototypeOffset,
   };
 };
 
@@ -510,6 +568,8 @@ interface ParseContext {
   readonly cursor: ChunkCursor;
   readonly version: LuaVersion;
   readonly sizeT: number;
+  readonly lnum: boolean;
+  readonly opcodeOrders: Set<KnownOpcodeOrder>;
   readonly regions: (LuaBytecodeRegion | undefined)[];
   readonly pathBudget: Budget;
   readonly limitations: string[];
@@ -642,6 +702,10 @@ const constantPayload = (
       return "none";
     }
     if (tag === 4) return "string";
+    if (context.lnum && tag === LNUM_INTEGER_TAG) {
+      context.cursor.skip(LNUM_INTEGER_BYTES, `${field}.integer`);
+      return "none";
+    }
   } else if (version === "5.3") {
     if (tag === 0) return "none";
     if (tag === 1) {
@@ -683,6 +747,49 @@ const pathFailure = (required: number) =>
     },
     { field: "prototypes" },
   );
+
+const fitsOpcodeOrder = (
+  code: Uint8Array,
+  little: boolean,
+  order: KnownOpcodeOrder,
+  declared: {
+    readonly maxStack: number;
+    readonly constants: number;
+    readonly children: number;
+  },
+): boolean => {
+  const opcodes = LUA_51_OPCODE_ORDERS[order];
+  const last = code.length / 4 - 1;
+  if (
+    last < 0 ||
+    readUint32At(code, last * 4, little) !==
+      FINAL_RETURN_OPERANDS + opcodes.return
+  )
+    return false;
+  for (let pc = 0; pc <= last; pc += 1) {
+    const word = readUint32At(code, pc * 4, little);
+    const opcode = word & 0x3f;
+    const operand = word >>> 14;
+    if (opcode >= LUA_51_OPCODES) return false;
+    if (((word >>> 6) & 0xff) >= declared.maxStack) return false;
+    if (
+      opcodes.constant.some((candidate) => candidate === opcode) &&
+      operand >= declared.constants
+    )
+      return false;
+    if (opcode === opcodes.closure && operand >= declared.children)
+      return false;
+    if (opcodes.jump.some((candidate) => candidate === opcode)) {
+      const target = pc + 1 + operand - 0x1ffff;
+      if (target < 0 || target > last) return false;
+    }
+    if (opcode === opcodes.setList && (operand & 0x1ff) === 0) {
+      pc += 1;
+      if (pc >= last) return false;
+    }
+  }
+  return true;
+};
 
 const parsePrototype = (
   context: ParseContext,
@@ -736,7 +843,7 @@ const parsePrototype = (
 
   const instructions = readCount(context, "code.count");
   const codeOffset = cursor.at;
-  cursor.skip(instructions * 4, "code");
+  const code = cursor.bytesOf(instructions * 4, "code");
   const constants = readCount(context, "constants.count");
   for (let constant = 0; constant < constants; constant += 1) {
     const tag = cursor.byte("constants.tag");
@@ -779,6 +886,16 @@ const parsePrototype = (
   if (version === "5.4" && upvalueNames !== 0) upvalueNames = upvalues;
   for (let name = 0; name < upvalueNames; name += 1)
     skipString(context, "upvalue_names.name");
+
+  for (const order of context.opcodeOrders)
+    if (
+      !fitsOpcodeOrder(code, cursor.little, order, {
+        maxStack,
+        constants,
+        children,
+      })
+    )
+      context.opcodeOrders.delete(order);
 
   context.regions[index] = {
     path,
@@ -1038,15 +1155,21 @@ export const parseLuaBytecode = (bytes: Uint8Array): LuaBytecodeLayout => {
     );
   if (hasLuaJitHeader(bytes)) return parseLuaJitBytecode(bytes);
   const header = parseHeader(bytes);
+  const lnum =
+    header.metadata.version === "5.1" && header.metadata.sizes.integer !== null;
   const context: ParseContext = {
     cursor: new ChunkCursor(bytes, header.metadata.endianness === "little"),
     version: header.metadata.version,
     sizeT: header.sizeT,
+    lnum,
+    opcodeOrders: new Set(
+      lnum ? (["standard", "tp-link-archer"] as const) : [],
+    ),
     regions: [],
     pathBudget: new Budget(LUA_BYTECODE_MAX_PATH_BYTES),
     limitations: [],
   };
-  context.cursor.at = header.metadata.header_bytes;
+  context.cursor.at = header.prototypeOffset;
   const mainUpvalues =
     context.version === "5.3" || context.version === "5.4"
       ? context.cursor.byte("main_upvalues")
@@ -1079,6 +1202,9 @@ export const parseLuaBytecode = (bytes: Uint8Array): LuaBytecodeLayout => {
     metadata: {
       ...header.metadata,
       main_upvalues: mainUpvalues,
+      ...(context.lnum
+        ? { opcode_order: [...context.opcodeOrders][0] ?? "unknown" }
+        : {}),
       prototype_count: regions.length,
       max_depth: maxDepth,
       source: mainPrototype.source,
