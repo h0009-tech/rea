@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
 import type { JsonValue } from "../jsonValue.js";
+import { parseDesktopTask } from "./appTask.js";
 import { evaluateTaskChecks } from "./appTaskChecks.js";
 import { draftTaskFiles, type TaskDraftFile } from "./appTaskDraft.js";
 import {
@@ -17,7 +18,7 @@ import {
 import { innermost } from "./appTaskDraftNamed.js";
 import { leftOutFiles } from "./appExportUnowned.js";
 import type { DesktopStatePath } from "./desktopState.js";
-import { xmlView } from "./stateFormats.js";
+import { textView, xmlView } from "./stateFormats.js";
 import { locatePointer } from "./viewPointer.js";
 
 describe("innermost draft pointers", () => {
@@ -114,6 +115,205 @@ it("omits checks for a lock left out of a selected folder but retains an explici
   ).toBeGreaterThan(0);
 });
 
+it.each(["insert", "delete"])(
+  "rejects a CSV %s that skips repeated readings in separate sensor groups",
+  (edit) => {
+    const file = "Documents/readings.csv";
+    const readings = (copies: number, spike: boolean) =>
+      text(
+        "sensor,value",
+        "1,0",
+        ...Array<string>(copies).fill("1,0"),
+        ...(spike ? ["1,1"] : []),
+        "2,7",
+        "3,0",
+        ...Array<string>(copies).fill("3,0"),
+      );
+    const small = readings(0, false);
+    const full = readings(125, true);
+    const [before, after, partial, offByTwo] =
+      edit === "insert"
+        ? ([small, full, readings(0, true), readings(124, true)] as const)
+        : ([full, small, readings(125, false), readings(1, false)] as const);
+    const { suggested, guards } = draftFile(file, "text", before, after);
+    const passes = (view: JsonValue) =>
+      passingChecks(file, view, [...suggested, ...guards], "text").every(
+        Boolean,
+      );
+
+    expect(passes(after)).toBe(true);
+    expect(passes(partial)).toBe(false);
+    expect(passes(offByTwo)).toBe(false);
+  },
+);
+
+it.each(["insert", "delete"])(
+  "rejects a bulk %s that updates the CSV total but skips the readings",
+  (edit) => {
+    const file = "Documents/readings.csv";
+    const readings = (copies: number, total: number) =>
+      text(
+        "sensor,value",
+        ...Array<string>(copies).fill("1,0"),
+        "2,7",
+        `Total,${String(total)}`,
+      );
+    const [start, end] =
+      edit === "insert" ? ([1, 251] as const) : ([251, 1] as const);
+    const before = readings(start, start + 1);
+    const after = readings(end, end + 1);
+    const { suggested, guards } = draftFile(file, "text", before, after);
+    const passes = (view: JsonValue) =>
+      passingChecks(file, view, [...suggested, ...guards], "text").every(
+        Boolean,
+      );
+
+    expect(passes(after)).toBe(true);
+    expect(passes(readings(start, end + 1))).toBe(false);
+    expect(passes(readings(end + 1, end + 1))).toBe(false);
+    expect(passes(readings(end, start + 1))).toBe(false);
+  },
+);
+
+it("does not infer a bulk insertion when the retained rows changed order", () => {
+  const before = text("sensor,value", "1,0", "2,7", "3,0");
+  const after = text(
+    "sensor,value",
+    "2,7",
+    ...Array<string>(250).fill("1,0"),
+    "3,0",
+  );
+  const { suggested } = draftFile(
+    "Documents/readings.csv",
+    "text",
+    before,
+    after,
+  );
+  expect(suggested).not.toContainEqual(
+    expect.objectContaining({ kind: "line_count", contains: "" }),
+  );
+});
+
+describe("draftTaskFiles for bulk text exports", () => {
+  it.each([
+    { scenario: "creating a file", before: null },
+    { scenario: "appending rows", before: text("Order,Total") },
+    {
+      scenario: "replacing a placeholder",
+      before: text("Order,Total", "pending"),
+    },
+  ])("rejects incomplete bulk exports when $scenario", ({ before }) => {
+    const file = "Documents/orders.csv";
+    const rows = Array.from({ length: 11 }, (_, i) => `A${String(i)},5`);
+    const after = text("Order,Total", ...rows);
+    const { suggested } = draftFile(file, "text", before, after);
+    const passes = (view: JsonValue) =>
+      passingChecks(file, view, suggested, "text").every(Boolean);
+    expect(passes(after)).toBe(true);
+    expect(passes(text())).toBe(false);
+    expect(passes(text("Order,Total", ...rows.slice(1)))).toBe(false);
+    expect(passes(text("Order,Total", ...rows, "extra"))).toBe(false);
+    if (before?.lines.includes("pending"))
+      expect(passes(text("Order,Total", "pending", ...rows.slice(1)))).toBe(
+        false,
+      );
+  });
+
+  it("rejects a replay that appends only the repeated fee from a batch", () => {
+    const file = "Documents/orders.csv";
+    const header = "Order,Total";
+    const fee = "Shipping,5";
+    const orders = Array.from({ length: 11 }, (_, i) => `A${String(i)},20`);
+    const before = text(header, fee);
+    const after = text(header, fee, ...orders, fee);
+    const { suggested } = draftFile(file, "text", before, after);
+    const passes = (view: JsonValue) =>
+      passingChecks(file, view, suggested, "text").every(Boolean);
+
+    expect(passes(after)).toBe(true);
+    expect(passes(text(header, fee, fee))).toBe(false);
+    expect(passes(text(header, fee, ...orders, "extra,20"))).toBe(false);
+  });
+
+  it.each([null, 0, 1])(
+    "rejects a shortened batch of identical readings with %s seed rows",
+    (seed) => {
+      const file = "Documents/readings.csv";
+      const readings = (count: number) =>
+        textView(["x,y", ...Array<string>(count).fill("0,0")].join("\r\n"));
+      const before = seed === null ? null : readings(seed);
+      const after = readings(250);
+      const { suggested, guards } = draftFile(file, "text", before, after);
+      const passes = (count: number) =>
+        passingChecks(
+          file,
+          readings(count),
+          [...suggested, ...guards],
+          "text",
+        ).every(Boolean);
+
+      expect(passes(250)).toBe(true);
+      expect(passes(1)).toBe(false);
+      expect(passes(249)).toBe(false);
+      expect(passes(251)).toBe(false);
+    },
+  );
+
+  it.each(["insert", "delete"])(
+    "rejects a CSV %s that skips the repeated readings before the last row",
+    (edit) => {
+      const file = "Documents/readings.csv";
+      const readings = (...batch: string[]) =>
+        text("x,y", "0,0", ...batch, "2,2");
+      const repeated = Array<string>(249).fill("0,0");
+      const full = readings(...repeated, "1,1");
+      const [before, after, partial, substituted] =
+        edit === "insert"
+          ? ([
+              readings(),
+              full,
+              readings("1,1"),
+              readings(...repeated, "0,0"),
+            ] as const)
+          : ([
+              full,
+              readings(),
+              readings(...repeated),
+              text("x,y", "1,1", "2,2"),
+            ] as const);
+      const { suggested, guards } = draftFile(file, "text", before, after);
+      const passes = (view: JsonValue) =>
+        passingChecks(file, view, [...suggested, ...guards], "text").every(
+          Boolean,
+        );
+
+      expect(passes(after)).toBe(true);
+      expect(passes(partial)).toBe(false);
+      expect(passes(substituted)).toBe(false);
+    },
+  );
+
+  it("keeps all ten exact counts when no slot remains for a total", () => {
+    const file = "Documents/orders.csv";
+    const fees = Array.from({ length: 10 }, (_, i) => `Fee${String(i)},5`);
+    const orders = Array.from({ length: 11 }, (_, i) => `A${String(i)},20`);
+    const after = text(...fees, ...orders, ...fees);
+    const { suggested } = draftFile(file, "text", text(...fees), after);
+    expect(suggested).toEqual(
+      fees.map((exact) => ({ kind: "line_count", file, exact, equals: 2 })),
+    );
+  });
+
+  it("does not infer an export total from a truncated list", () => {
+    const file = "Documents/orders.csv";
+    const lines = Array.from({ length: 11 }, (_, i) => String(i));
+    const after = { lines, line_count: 250, truncated: true };
+    expect(draftFile(file, "text", null, after).suggested).toEqual([
+      { kind: "file_present", file },
+    ]);
+  });
+});
+
 describe("draftTaskFiles", () => {
   it.each([
     ["text", text("milk", "bread"), text("milk")],
@@ -133,6 +333,54 @@ describe("draftTaskFiles", () => {
         new Map(),
       );
       expect(missing.some(({ passed }) => !passed)).toBe(true);
+    },
+  );
+
+  it.each([2, 100])(
+    "requires a text file to remain empty after clearing %i lines",
+    (count) => {
+      const file = "Documents/notes.txt";
+      const before = textView(
+        Array.from({ length: count }, (_, i) => `note ${String(i)}`).join("\n"),
+      );
+      const after = textView("");
+      const { suggested } = draftFile(file, "text", before, after);
+      const task = parseDesktopTask({
+        name: "notes",
+        prompt: "Clear the notes file.",
+        checks: suggested,
+      });
+      if (!task.ok) throw new Error(task.error);
+      const passes = (view?: JsonValue) =>
+        evaluateTaskChecks(
+          task.value.checks,
+          view === undefined
+            ? new Map()
+            : new Map([[file, { format: "text", view }]]),
+        ).every(({ passed }) => passed);
+      expect(passes(after)).toBe(true);
+      expect(passes(before)).toBe(false);
+      expect(passes(textView("unrelated"))).toBe(false);
+      expect(passes(textView("\n"))).toBe(false);
+      expect(passes()).toBe(false);
+    },
+  );
+
+  it.each([{ added: [] }, { added: ["closed"] }])(
+    "rejects a partial bulk text deletion with added lines $added",
+    ({ added }) => {
+      const file = "Documents/queue.txt";
+      const old = Array.from({ length: 11 }, (_, i) => `job ${String(i)}`);
+      const before = text("header", ...old);
+      const after = text("header", ...added);
+      const { suggested } = draftFile(file, "text", before, after);
+      const passes = (view: JsonValue) =>
+        passingChecks(file, view, suggested, "text").every(Boolean);
+      expect(passes(after)).toBe(true);
+      expect(passes(text("header", ...added, "job 0"))).toBe(false);
+      expect(passes(text(...added))).toBe(false);
+      expect(passes(before)).toBe(false);
+      if (added.length > 0) expect(passes(text("header", "job 0"))).toBe(false);
     },
   );
 

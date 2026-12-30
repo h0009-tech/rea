@@ -100,7 +100,8 @@ const draftVersion = (version: Version, withView: boolean) => {
   };
 };
 
-const linesOf = (version: Version) => textViewLines(version.view);
+const linesOf = (version: Version) =>
+  version.present ? textViewLines(version.view) : [];
 
 const sharedLineCounts = (
   before: ReadonlyMap<string, number>,
@@ -130,18 +131,33 @@ const wholeLineChecks = (
   return checks;
 };
 
+const bulkEditKeepsSharedLines = (
+  shorter: readonly string[],
+  longer: readonly string[],
+  longerCounts: ReadonlyMap<string, number>,
+): boolean => {
+  if (longer.length - shorter.length <= MAX_SUGGESTIONS) return false;
+  let next = 0;
+  for (const line of shorter) {
+    if (!longerCounts.has(line)) continue;
+    const match = longer.indexOf(line, next);
+    if (match === -1) return false;
+    next = match + 1;
+  }
+  return shorter.length === 0 || next > 0;
+};
+
 const textSuggestions = (
   file: string,
   baseline: Version,
   final: Version,
 ): FileDraft => {
-  const beforeLines = baseline.present ? linesOf(baseline) : [];
+  const beforeLines = linesOf(baseline);
   const afterLines = linesOf(final);
   const before = countValues(beforeLines);
   const after = countValues(afterLines);
   const added = [...after.keys()].filter((line) => !before.has(line));
   const gone = [...before.keys()].filter((line) => !after.has(line));
-  const suggestions: Suggestion[] = [];
   const truncated = [baseline, final].some(
     (version) => isRecord(version.view) && version.view.truncated === true,
   );
@@ -153,7 +169,7 @@ const textSuggestions = (
           { added, counted: !truncated },
         )
       : { wholeLines: [], checks: [], notes: [] };
-  suggestions.push(...gained.checks);
+  const suggestions: Suggestion[] = [...gained.checks];
   const formatNotes = readAsTextNotes(file, afterLines);
   const unreadableAttributes = gained.notes.find(
     ({ code }) => code === "read_as_text",
@@ -171,24 +187,38 @@ const textSuggestions = (
               },
         )),
   ];
-  if (!truncated) {
-    if (gone.length > 0 && gone.length <= MAX_SUGGESTIONS)
+  const empty = isRecord(final.view) && final.view.line_count === 0;
+  const equals = afterLines.length;
+  const canListRemovals = !empty && gone.length <= MAX_SUGGESTIONS;
+  if (!truncated || empty) {
+    if (canListRemovals && gone.length > 0)
       suggestions.push({ kind: "lines_absent", file, lines: gone });
     for (const { line, final: n } of sharedLineCounts(before, after).filter(
       ({ line }) => /\p{L}/u.test(line),
     ))
       suggestions.push({ kind: "line_count", file, exact: line, equals: n });
+    if (!canListRemovals && equals < beforeLines.length)
+      suggestions.unshift({ kind: "line_count", file, contains: "", equals });
   }
-  const slots =
-    MAX_SUGGESTIONS - suggestions.length - (baseline.present ? 0 : 1);
+  const limit = MAX_SUGGESTIONS - (baseline.present ? 0 : 1);
+  const slots = limit - suggestions.length;
+  const counts = truncated ? undefined : after;
   suggestions.unshift(
-    ...wholeLineChecks(
-      file,
-      gained.wholeLines,
-      truncated ? undefined : after,
-      slots,
-    ),
+    ...wholeLineChecks(file, gained.wholeLines, counts, slots),
   );
+  if (!truncated && suggestions.length < limit) {
+    const unverifiedGrowth =
+      equals > beforeLines.length &&
+      added.length > MAX_SUGGESTIONS &&
+      suggestions.every(({ kind }) => kind === "lines_absent");
+    const bulkEdit =
+      equals < beforeLines.length
+        ? canListRemovals &&
+          bulkEditKeepsSharedLines(afterLines, beforeLines, before)
+        : bulkEditKeepsSharedLines(beforeLines, afterLines, after);
+    if (unverifiedGrowth || bulkEdit)
+      suggestions.unshift({ kind: "line_count", file, contains: "", equals });
+  }
   return {
     ...NO_VALUES,
     suggested: suggestions,
