@@ -121,6 +121,8 @@
 
 - Recognize sparse TAR members marked by `SCHILY.realsize` or `SUN.holesdata` so archive and Debian package inspection avoid reporting their stored bytes as complete files. [#25613](https://github.com/morluto/rea/pull/25613). Thanks @ShuaixinHuang.
 
+- Accept the zero padding that `mkimage -B` writes between and after external FIT images, as in U-Boot images for Rockchip boards, instead of reporting unexposed bytes. [#25858](https://github.com/morluto/rea/pull/25858). Thanks @Plastic-time.
+
 - Cancel an APK signature inspection while a previous file is still closing. The earlier cleanup continues and the next inspection can retry. [#26720](https://github.com/morluto/rea/pull/26720)
 
 - Honor cancellation while Go binary and PE resource inspections wait for an earlier file handle to close. The existing cleanup continues.
