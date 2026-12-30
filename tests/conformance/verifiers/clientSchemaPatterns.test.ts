@@ -105,3 +105,48 @@ it("keeps pattern encounter order while visiting a shared schema object only onc
     }),
   ).toEqual(["^first", "nested$", "^second"]);
 });
+
+it("traverses references into newly discovered embedded resources using their resolved target scope", () => {
+  const schema = {
+    $id: "https://example.test/root.json",
+    type: "object",
+    $defs: {
+      Child: {
+        $id: "dir/child.json",
+        default: {
+          inner: {
+            $id: "inner.json",
+            $defs: {
+              Branch: {
+                properties: {
+                  value: { type: "string", pattern: "^ok$" },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+    properties: {
+      x: { $ref: "dir/inner.json#/$defs/Branch/properties/value" },
+      helper: { $ref: "dir/child.json#/default/inner" },
+    },
+  };
+  expect(assertClientSchemaPatterns(schema)).toEqual(["^ok$"]);
+});
+
+it("keeps local fragment references working when an embedded resource has an unresolvable relative $id", () => {
+  for (const id of ["../child.json", "//example.test/child.json"]) {
+    expect(() =>
+      assertClientSchemaPatterns({
+        $defs: {
+          child: {
+            $id: id,
+            $ref: "#/default",
+            default: { pattern: "[" },
+          },
+        },
+      }),
+    ).toThrow(SyntaxError);
+  }
+});

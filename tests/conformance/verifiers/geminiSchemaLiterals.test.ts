@@ -102,3 +102,56 @@ it("reports a boolean enum value when the enum also contains an empty string", (
     reason: "boolean",
   });
 });
+
+it("reports root-relative diagnostic paths when traversing references into newly discovered embedded resources", () => {
+  const schema = {
+    $id: "https://example.test/root.json",
+    type: "object",
+    $defs: {
+      Child: {
+        $id: "dir/child.json",
+        default: {
+          inner: {
+            $id: "inner.json",
+            $defs: {
+              Branch: {
+                properties: {
+                  value: { const: false },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+    properties: {
+      x: { $ref: "dir/inner.json#/$defs/Branch/properties/value" },
+      helper: { $ref: "dir/child.json#/default/inner" },
+    },
+  };
+  expect(geminiUnsupportedLiteral(schema)).toEqual({
+    path: "$.$defs.Child.default.inner.$defs.Branch.properties.value.const",
+    keyword: "const",
+    reason: "boolean",
+  });
+});
+
+it("checks local fragment references inside embedded resources whose external relative $id is unknown", () => {
+  for (const id of ["../child.json", "//example.test/child.json"]) {
+    expect(
+      geminiUnsupportedLiteral({
+        $defs: {
+          child: {
+            $id: id,
+            $ref: "#/default",
+            default: { enum: ["named", ""] },
+          },
+        },
+      }),
+    ).toEqual({
+      path: "$.$defs.child.default.enum",
+      keyword: "enum",
+      reason: "empty-string",
+    });
+  }
+});
