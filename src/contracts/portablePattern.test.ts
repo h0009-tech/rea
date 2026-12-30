@@ -8,6 +8,7 @@ import {
 } from "./advertisedDialect.js";
 import { advertiseToolInput } from "./advertisedTool.js";
 import { presentInputJsonSchema } from "./inputSchemaPresentation.js";
+import { shareOutputDefinitions } from "./outputSchemaDefinitions.js";
 import { presentOutputJsonSchema } from "./outputSchemaPresentation.js";
 import { projectPortablePattern } from "./portablePattern.js";
 
@@ -552,4 +553,133 @@ describe("advertised pattern presentation through collapsing unions", () => {
     expect(schema.default).toEqual(literal);
     expect(schema).not.toHaveProperty("$ref");
   });
+});
+
+describe("advertised output pattern presentation across embedded resources", () => {
+  it("preserves embedded resource scope across chained output references", () => {
+    const canonical = {
+      $id: "https://example.test/root",
+      $defs: {
+        leaf: { type: "string" },
+        sub: {
+          $id: "sub",
+          $defs: {
+            leaf: { type: "string", pattern: lookAround },
+            alias: { $ref: "#/$defs/leaf" },
+          },
+        },
+      },
+      type: "object",
+      properties: {
+        negated: { not: { $ref: "sub#/$defs/alias" } },
+        direct: { $ref: "sub#/$defs/leaf" },
+      },
+    };
+    const presented = presentOutputJsonSchema(canonical);
+    const validate = new Ajv2020({ strict: false }).compile(presented);
+    expect(validate({ negated: "con", direct: "abc" })).toBe(true);
+    expect(validate({ negated: "con", direct: 42 })).toBe(false);
+    expect(presented).toHaveProperty(["properties", "direct"], {
+      $ref: "sub#/$defs/leaf",
+    });
+  });
+
+  it("checks removable pointer locations against the target resource scope and dialect", () => {
+    const canonical = {
+      $schema: "https://json-schema.org/draft/2020-12/schema",
+      $id: "https://example.test/root",
+      $defs: {
+        sub: {
+          $id: "sub",
+          $schema: "http://json-schema.org/draft-07/schema#",
+          definitions: {
+            word: { $id: "#word", type: "object" },
+          },
+          type: "object",
+          properties: {
+            a: {
+              $ref: "#word",
+              properties: { kept: { type: "string" } },
+            },
+          },
+        },
+      },
+      type: "object",
+      properties: {
+        fromSub: { $ref: "sub#/properties/a/properties/kept" },
+        name: { type: "string", pattern: lookAround },
+      },
+    };
+    const presented = presentOutputJsonSchema(canonical);
+    expect(presented).not.toHaveProperty(["properties", "fromSub", "$ref"]);
+    expect(presented).toHaveProperty(
+      ["properties", "fromSub", "description"],
+      expect.stringContaining("reduced form"),
+    );
+  });
+
+  it("reduces references into embedded resources under removable ancestors", () => {
+    const canonical = {
+      $id: "https://example.test/root.json",
+      type: "object",
+      not: {
+        $id: "sub.json",
+        type: "object",
+        required: ["inner"],
+        properties: {
+          inner: { type: "string", pattern: lookAround },
+        },
+      },
+      properties: {
+        outside: { $ref: "sub.json#/properties/inner" },
+      },
+    };
+    const presented = shareOutputDefinitions(
+      presentOutputJsonSchema(canonical),
+    );
+    expect(presented).not.toHaveProperty("not");
+    expect(presented).not.toHaveProperty(["properties", "outside", "$ref"]);
+    expect(presented).toHaveProperty(
+      ["properties", "outside", "description"],
+      expect.stringContaining("reduced form"),
+    );
+    const validate = new Ajv2020({ strict: false }).compile(presented);
+    expect(validate({ outside: "abc" })).toBe(true);
+    expect(validate({ outside: "con" })).toBe(true);
+  });
+
+  it.each(["then", "else"])(
+    "reduces references into deeply nested embedded resources under %s",
+    (branch) => {
+      const canonical = {
+        $id: "https://example.test/root.json",
+        type: "object",
+        if: {
+          properties: {
+            flag: { type: "string", pattern: lookAround },
+          },
+        },
+        [branch]: {
+          $id: "branch.json",
+          $defs: {
+            nested: {
+              $id: "nested.json",
+              type: "string",
+            },
+          },
+        },
+        properties: {
+          flag: { type: "string" },
+          outside: { $ref: "nested.json" },
+        },
+      };
+      const presented = shareOutputDefinitions(
+        presentOutputJsonSchema(canonical),
+      );
+      expect(presented).not.toHaveProperty(branch);
+      expect(presented).not.toHaveProperty(["properties", "outside", "$ref"]);
+      const validate = new Ajv2020({ strict: false }).compile(presented);
+      expect(validate({ flag: "con", outside: "abc" })).toBe(true);
+    },
+  );
 });

@@ -229,7 +229,7 @@ class BudgetedSchemaSerializer {
     if (scopeRefs?.has(ref)) return false;
     const target = this.references.resolve(currentScope, ref);
     if (target.kind !== "target") return false;
-    const targetScope = target.scope ?? currentScope;
+    const targetScope = target.scope;
     if (this.strip && this.isStrippedTarget(targetScope, target.path)) {
       return false;
     }
@@ -394,6 +394,28 @@ export const inlineWithinBudget = (
   return serializedBytes(schema) <= budgetBytes ? schema : undefined;
 };
 
+export const resolveScopedSchema = (
+  value: unknown,
+  references: JsonSchemaReferences,
+  rootScope: JsonSchemaScope,
+): { readonly value: unknown; readonly scope: JsonSchemaScope } | undefined => {
+  let resolved = value;
+  let scope: JsonSchemaScope | undefined = rootScope;
+  const active = new Set<object>();
+  while (isSchemaObject(resolved)) {
+    if (active.has(resolved)) return undefined;
+    scope = references.enter(resolved, scope);
+    if (scope === undefined) return undefined;
+    if (typeof resolved.$ref !== "string") break;
+    active.add(resolved);
+    const target = references.resolve(scope, resolved.$ref);
+    if (target.kind !== "target") return undefined;
+    resolved = target.value;
+    scope = target.scope;
+  }
+  return { value: resolved, scope };
+};
+
 const collectAlternatives = <Item>(
   observe: (
     schema: Record<string, unknown>,
@@ -402,21 +424,19 @@ const collectAlternatives = <Item>(
   combine: (items: Item[]) => readonly Item[] = (items) => items,
 ) => {
   const collect = (
-    schema: unknown,
+    value: unknown,
     references: JsonSchemaReferences,
-    inherited: JsonSchemaScope | undefined,
-    active: ReadonlySet<object> = new Set(),
+    inherited: JsonSchemaScope,
+    active = new Set<object>(),
   ): readonly Item[] | undefined => {
-    if (!isSchemaObject(schema)) return undefined;
-    const scope = references.enter(schema, inherited);
-    if (scope === undefined) return undefined;
-    if (typeof schema.$ref === "string") {
-      if (active.has(schema)) return undefined;
-      const target = references.resolve(scope, schema.$ref);
-      return target.kind === "target"
-        ? collect(target.value, references, scope, new Set([...active, schema]))
-        : undefined;
-    }
+    const resolved = resolveScopedSchema(value, references, inherited);
+    if (
+      resolved === undefined ||
+      !isSchemaObject(resolved.value) ||
+      active.has(resolved.value)
+    )
+      return undefined;
+    const { value: schema, scope } = resolved;
     const observed = observe(schema, scope);
     if (observed !== null) return observed;
     const alternatives = Array.isArray(schema.anyOf)
@@ -425,9 +445,11 @@ const collectAlternatives = <Item>(
         ? schema.oneOf
         : [];
     if (alternatives.length === 0) return undefined;
+    active.add(schema);
     const nested = alternatives.map((branch) =>
       collect(branch, references, scope, active),
     );
+    active.delete(schema);
     return nested.some((items) => items === undefined)
       ? undefined
       : combine(nested.flatMap((items) => items ?? []));
@@ -516,14 +538,15 @@ const reducedItemSchema = (
 const reducedPropertyTypes = (
   value: unknown,
   references: JsonSchemaReferences,
+  rootScope: JsonSchemaScope,
 ): Record<string, unknown> => {
-  const types = detectedTypes(value, references, references.rootScope);
+  const types = detectedTypes(value, references, rootScope);
   if (types === undefined || types.length === 0) return {};
   if (!types.includes("array")) return typedAlternatives(types);
   const array = {
     type: "array",
     items: reducedItemSchema(
-      arrayItemAlternatives(value, references, references.rootScope),
+      arrayItemAlternatives(value, references, rootScope),
       references,
     ),
   };
@@ -534,21 +557,37 @@ const reducedPropertyTypes = (
       };
 };
 
+export const summarizeUnionProperty = (
+  value: unknown,
+  references: JsonSchemaReferences,
+  scope: JsonSchemaScope,
+): unknown => {
+  if (!isSchemaObject(value)) return value;
+  const target = resolveScopedSchema(value, references, scope);
+  if (target === undefined) return undefined;
+  const resolved = target.value;
+  if (resolved === false) return false;
+  if (
+    (resolved === true ||
+      (isSchemaObject(resolved) && resolved.type === undefined)) &&
+    typeof value.type === "string" &&
+    references.enter(value, scope)?.dialect === "draft-2020-12"
+  )
+    return { type: value.type, description: value.description };
+  if (!isSchemaObject(resolved)) return undefined;
+  if (resolved.type === "array")
+    return {
+      ...reducedPropertyTypes(resolved, references, target.scope),
+      description: resolved.description,
+    };
+  return resolved;
+};
+
 export const resolveRootProperty = (
   value: unknown,
   references: JsonSchemaReferences,
-): unknown => {
-  let resolved = value;
-  let scope: JsonSchemaScope | undefined = references.rootScope;
-  for (let hops = 0; isSchemaObject(resolved) && hops < 8; hops++) {
-    scope = references.enter(resolved, scope);
-    if (scope === undefined || typeof resolved.$ref !== "string") break;
-    const target = references.resolve(scope, resolved.$ref);
-    if (target.kind !== "target") return undefined;
-    resolved = target.value;
-  }
-  return resolved;
-};
+): unknown =>
+  resolveScopedSchema(value, references, references.rootScope)?.value;
 
 const SCALAR_RULE_KEYS = [
   "enum",
@@ -578,13 +617,14 @@ const onlyScalarRules = (schema: unknown): schema is Record<string, unknown> =>
 const literalUnionValues = (
   schema: Record<string, unknown>,
   references: JsonSchemaReferences,
+  rootScope: JsonSchemaScope,
 ): readonly unknown[] | undefined => {
   if (!Array.isArray(schema.anyOf) || schema.anyOf.length === 0)
     return undefined;
   const values: unknown[] = [];
   const types = new Set<unknown>();
   for (const member of schema.anyOf) {
-    const resolved = resolveRootProperty(member, references);
+    const resolved = resolveScopedSchema(member, references, rootScope)?.value;
     if (!isSchemaObject(resolved)) return undefined;
     types.add(resolved.type);
     if (Object.hasOwn(resolved, "const")) values.push(resolved.const);
@@ -600,10 +640,13 @@ const literalUnionValues = (
 const scalarRules = (
   value: unknown,
   references: JsonSchemaReferences,
+  rootScope: JsonSchemaScope,
 ): Record<string, unknown> => {
-  const resolved = resolveRootProperty(value, references);
-  if (!isSchemaObject(resolved)) return {};
-  const literals = literalUnionValues(resolved, references);
+  const resolvedTarget = resolveScopedSchema(value, references, rootScope);
+  if (resolvedTarget === undefined || !isSchemaObject(resolvedTarget.value))
+    return {};
+  const { value: resolved, scope } = resolvedTarget;
+  const literals = literalUnionValues(resolved, references, scope);
   if (literals !== undefined) return { enum: literals };
   if (typeof resolved.type !== "string" || !SCALAR_TYPES.has(resolved.type))
     return {};
@@ -617,12 +660,27 @@ const scalarRules = (
   return rules;
 };
 
+const propertyDependencies = (value: unknown) => {
+  if (!isSchemaObject(value)) return undefined;
+  const entries = Object.entries(value).filter(([, dependency]) =>
+    Array.isArray(dependency),
+  );
+  return entries.length === 0 ? undefined : Object.fromEntries(entries);
+};
+
 export const reduceToShallowProperties = (
   schema: Record<string, unknown>,
   reducedAnnotation: string,
   references: JsonSchemaReferences = new JsonSchemaReferences(schema),
-  keepScalarRules = true,
-  keepDescription: (name: string, property: unknown) => boolean = () => true,
+  {
+    keepScalarRules = true,
+    keepDescription = () => true,
+    scope: rootScope = references.rootScope,
+  }: {
+    readonly keepScalarRules?: boolean;
+    readonly keepDescription?: (name: string, property: unknown) => boolean;
+    readonly scope?: JsonSchemaScope;
+  } = {},
 ): Record<string, unknown> => {
   const properties = isSchemaObject(schema.properties) ? schema.properties : {};
   const description = [
@@ -642,8 +700,8 @@ export const reduceToShallowProperties = (
       return [
         name,
         {
-          ...reducedPropertyTypes(value, references),
-          ...(keepScalarRules ? scalarRules(value, references) : {}),
+          ...reducedPropertyTypes(value, references, rootScope),
+          ...(keepScalarRules ? scalarRules(value, references, rootScope) : {}),
           ...description,
         },
       ];
@@ -668,9 +726,10 @@ export const reduceToShallowProperties = (
       ? { additionalProperties: false }
       : {}),
     ...Object.fromEntries(
-      ["dependentRequired", "dependencies"].flatMap((key) =>
-        isSchemaObject(schema[key]) ? [[key, schema[key]]] : [],
-      ),
+      ["dependentRequired", "dependencies"].flatMap((key) => {
+        const dependencies = propertyDependencies(schema[key]);
+        return dependencies === undefined ? [] : [[key, dependencies]];
+      }),
     ),
   };
 };

@@ -141,22 +141,24 @@ export const compactAdvertisedInputSchema = (
         presentation: "inline",
       };
   }
-  const reductionSource =
-    expanded === undefined
-      ? schema
-      : rootUnionSchemaForReduction(schema, references, budgetBytes);
+  const reductionSource = rootUnionSchemaForReduction(
+    schema,
+    references,
+    budgetBytes,
+  );
   for (const [keepScalarRules, keepDescription] of [
     [true, () => true],
     [true, isAuthoredDescription],
     [false, () => true],
+    [true, () => false],
+    [false, () => false],
   ] as const) {
     const reduced = projectToAdvertisedDialect(
       reduceToShallowProperties(
         reductionSource,
         INPUT_REDUCED_ANNOTATION,
         references,
-        keepScalarRules,
-        keepDescription,
+        { keepScalarRules, keepDescription },
       ),
     );
     if (serializedBytes(reduced.schema) <= budgetBytes)

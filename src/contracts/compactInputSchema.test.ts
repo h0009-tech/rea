@@ -887,6 +887,35 @@ it.each(["$dynamicRef", "$recursiveRef"])(
   },
 );
 
+it.each(["#root", "#root.v1", ""])(
+  "retains the document URI of a Draft 7 root with suffix %j",
+  (suffix) => {
+    const document = "https://example.test/schema/root.json";
+    const source = {
+      $schema: schemaUri("draft-07"),
+      $id: document + suffix,
+      type: "object",
+      definitions: { text: { type: "string" } },
+      properties: {
+        a: { $ref: document + "#/definitions/text" },
+        b: { $ref: "root.json#/definitions/text" },
+      },
+    };
+    checkExpansion("draft-07", source, [
+      {},
+      { a: "text", b: "label" },
+      { a: 1 },
+      { b: false },
+    ]);
+    const { schema } = compactAtAdvertisedBudget(source);
+    expect(hasAdvertisedInputDialectViolation(schema)).toBe(false);
+    expect(schema.properties).toMatchObject({
+      a: { type: "string" },
+      b: { type: "string" },
+    });
+  },
+);
+
 it.each(["", "#legacy", "https://example.test/root.json"])(
   "does not invent a pointer resource for an aliased or ambiguous nested ID %j",
   (id) => {
@@ -1406,3 +1435,84 @@ it.each([
     ]);
   },
 );
+
+it("preserves embedded resource scope when reducing properties that reference nested definitions", () => {
+  const padding = Object.fromEntries(
+    Array.from({ length: 500 }, (_, index) => [
+      `field_${index}`,
+      { type: "string", minLength: 1 },
+    ]),
+  );
+  const source = {
+    $id: "https://example.test/root.json",
+    type: "object",
+    $defs: {
+      sub: {
+        $id: "sub.json",
+        $defs: {
+          tag: { type: "string", enum: ["alpha", "beta"], default: "alpha" },
+          tagAlias: { $ref: "#/$defs/tag" },
+          item: { type: "integer" },
+          list: { type: "array", items: { $ref: "#/$defs/item" } },
+          choiceA: { type: "string", const: "fast" },
+          choiceB: { type: "string", const: "full" },
+          modeUnion: {
+            anyOf: [{ $ref: "#/$defs/choiceA" }, { $ref: "#/$defs/choiceB" }],
+          },
+        },
+      },
+    },
+    properties: {
+      tag: { $ref: "sub.json#/$defs/tagAlias" },
+      tags: { $ref: "sub.json#/$defs/list" },
+      mode: { $ref: "sub.json#/$defs/modeUnion" },
+      extra: { type: "object", properties: padding },
+    },
+    required: ["tag", "tags", "mode"],
+  };
+  const compacted = compactAtAdvertisedBudget(source);
+  expect(compacted.presentation).toBe("reduced");
+  expect(compacted.schema).toHaveProperty(["properties", "tag"], {
+    type: "string",
+    enum: ["alpha", "beta"],
+  });
+  expect(compacted.schema).toHaveProperty(["properties", "tags"], {
+    type: "array",
+    items: { type: "integer" },
+  });
+  expect(compacted.schema).toHaveProperty(["properties", "mode"], {
+    type: "string",
+    enum: ["fast", "full"],
+  });
+  expect(compacted.guidance.join(" ")).toContain('tag="alpha"');
+});
+
+it("records chained references reached through embedded resource data in the target scope", () => {
+  const references = new JsonSchemaReferences({
+    $id: "https://example.test/root.json",
+    type: "object",
+    properties: {
+      alias: { $ref: "sub.json#/default/first" },
+    },
+    $defs: {
+      sub: {
+        $id: "sub.json",
+        $defs: { leaf: { type: "string" } },
+        default: {
+          first: { $ref: "#/$defs/leaf" },
+        },
+      },
+    },
+  });
+  const resolved = [...references.references()].map(({ scope, target }) => ({
+    baseUri: scope.baseUri,
+    target,
+  }));
+  expect(resolved).toContainEqual({
+    baseUri: "https://example.test/sub.json",
+    target: expect.objectContaining({
+      kind: "target",
+      value: { type: "string" },
+    }),
+  });
+});
