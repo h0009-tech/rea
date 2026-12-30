@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Let cancelled Jadx Java module probes return while an earlier retained resource cleanup finishes.
+
 - Let cancelled ELF note, dependency, unwind, build-config and kernel-module inspections return while a previous file close finishes. [#26897](https://github.com/morluto/rea/pull/26897) Thanks @XiaoBinGan.
 
 - Report the field and byte position in the containing file for malformed Godot pack member offsets and file bases. [#26899](https://github.com/morluto/rea/pull/26899) Thanks @XiaoBinGan.
