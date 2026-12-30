@@ -8,7 +8,7 @@ const makeHeader = (
   kind: "godot-pck",
   format_version: 2,
   engine_major: 4,
-  engine_minor: 0,
+  engine_minor: 2,
   engine_patch: 0,
   pack_start: 0,
   pack_end: 128,
@@ -97,6 +97,48 @@ describe("godotPckByteAccountLimitations", () => {
       ).resolves.toEqual(unaccounted(bytes, ranges, first));
     },
   );
+
+  it.each([
+    { version: [4, 0, 0], format: 2, accepted: true },
+    { version: [4, 0, 4], format: 2, accepted: true },
+    { version: [4, 1, 0], format: 2, accepted: true },
+    { version: [4, 1, 2], format: 2, accepted: true },
+    { version: [4, 1, 3], format: 2, accepted: false },
+    { version: [4, 2, 0], format: 2, accepted: false },
+    { version: [3, 0, 0], format: 2, accepted: false },
+    { version: [5, 0, 0], format: 2, accepted: false },
+    { version: [4, 0, 0], format: 1, accepted: false },
+  ] as const)(
+    "treats nonzero alignment bytes from Godot $version format $format as padding: $accepted",
+    async ({ version, format, accepted }) => {
+      await expect(
+        godotPckByteAccountLimitations(
+          makeHeader({
+            engine_major: version[0],
+            engine_minor: version[1],
+            engine_patch: version[2],
+            format_version: format,
+          }),
+          101,
+          [member(112, 8)],
+          filled(0xaa),
+        ),
+      ).resolves.toEqual(
+        accepted ? [] : [expect.stringContaining("does not account for")],
+      );
+    },
+  );
+
+  it("reports a gap wider than the alignment in a pack with random padding", async () => {
+    await expect(
+      godotPckByteAccountLimitations(
+        makeHeader({ engine_minor: 0 }),
+        101,
+        [member(120, 8)],
+        filled(0xaa),
+      ),
+    ).resolves.toEqual(unaccounted(19, 1, 101));
+  });
 
   it("reports padding beyond a short read and retains the verified prefix", async () => {
     await expect(
