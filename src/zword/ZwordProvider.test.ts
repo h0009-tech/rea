@@ -1,0 +1,310 @@
+import { failedInspectionDescriptor } from "../../tests/fixtures/processInspectionCleanup.js";
+import { ownedOutput } from "../../tests/support/reverseEngineeringCompositionFixtures.js";
+import { awaitAcknowledgement } from "../../tests/fixtures/lifecycleAcknowledgement.js";
+import { AnalysisInputError } from "../domain/analysisErrorCore.js";
+import { createDeferred } from "../../tests/fixtures/deferred.js";
+import { afterEach, expect, it, vi } from "vitest";
+import { existsSync } from "node:fs";
+import * as runner from "../process/OwnedCommand.js";
+import { ZwordProvider } from "./ZwordProvider.js";
+
+const target = {
+  path: "/sample",
+  format: "elf",
+  kind: "executable",
+  architecture: "x86_64",
+  availableArchitectures: ["x86_64"],
+  sha256: "a".repeat(64),
+} as const;
+const provider = new ZwordProvider(process.execPath);
+const sweep_id = "b".repeat(64);
+const binary_id = target.sha256;
+function mockEngine(change: Record<string, unknown> = {}) {
+  const calls: string[] = [];
+  let store = "";
+  vi.spyOn(runner, "runOwnedCommand").mockImplementation(
+    async ({ arguments: args }) => {
+      const op = args[0] ?? "";
+      calls.push(op);
+      if (args.includes("--store")) store = args.at(-1) ?? "";
+      const offset = Number(args[args.indexOf("--offset") + 1]);
+      const output: Record<string, unknown> = {
+        import: { binary_id },
+        "sweep-prepare": {
+          binary_id,
+          sweep_id,
+          discovery_status: "partial",
+          candidate_count: 2,
+        },
+        "sweep-page": {
+          binary_id,
+          sweep_id,
+          offset,
+          entries: [
+            {
+              candidate: {
+                address: 16 + offset,
+                name: offset === 0 ? "first" : "last",
+              },
+            },
+          ],
+          next_offset: offset === 0 ? 1 : null,
+        },
+        decompile: {
+          binary_id,
+          address: "0x11",
+          complete_text: true,
+          status: "complete",
+          analysis_status: "complete",
+          pseudocode: "return 3;",
+          decompilation: { status: "complete", artifact_id: sweep_id },
+        },
+        ...change,
+      };
+      const stdout =
+        op === "--version" ? "zword 0.2.4" : JSON.stringify(output[op]);
+      return ownedOutput(stdout);
+    },
+  );
+  return { calls, store: () => store };
+}
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+async function open() {
+  const resolution = await provider.resolveAnalysisProfile(target);
+  if (!resolution.ok) throw resolution.error;
+  return provider.createClient(target, resolution.value.profile);
+}
+it("reports partial discovery, reuses the pinned inventory and removes the private store", async () => {
+  const mock = mockEngine();
+  const client = await open();
+  try {
+    const result = await client.execute("list_procedures", {});
+    expect(result).toMatchObject({
+      ok: true,
+      value: {
+        result: [
+          { address: "0x10", value: "first" },
+          { address: "0x11", value: "last" },
+        ],
+        limitations: expect.arrayContaining([
+          expect.stringContaining("partial"),
+        ]),
+      },
+    });
+    expect(
+      await client.execute("procedure_address", { procedure: "last" }),
+    ).toMatchObject({ ok: true, value: { result: "0x11" } });
+    expect(
+      await client.execute("procedure_pseudo_code", { procedure: "0x0011" }),
+    ).toMatchObject({
+      ok: true,
+      value: { result: "return 3;", provider: { id: "zword" } },
+    });
+    expect(mock.calls).toEqual([
+      "--version",
+      "import",
+      "sweep-prepare",
+      "sweep-page",
+      "sweep-page",
+      "decompile",
+    ]);
+    for (const [, limits] of vi.mocked(runner.runOwnedCommand).mock.calls) {
+      expect(limits.diagnosticBytes).toEqual({
+        stdout: 8 * 1024 * 1024,
+        stderr: 8 * 1024 * 1024,
+      });
+    }
+    expect(existsSync(mock.store())).toBe(true);
+  } finally {
+    await client.close();
+  }
+  expect(existsSync(mock.store())).toBe(false);
+  expect((await client.execute("list_documents", {})).ok).toBe(false);
+});
+it.each([
+  { import: { binary_id: "f".repeat(64) } },
+  {
+    "sweep-page": {
+      binary_id,
+      sweep_id,
+      offset: 0,
+      entries: [],
+      next_offset: 0,
+    },
+  },
+  { decompile: { binary_id, status: "partial", complete_text: false } },
+])("rejects unverified engine output %o", async (change) => {
+  mockEngine(change);
+  const client = await open();
+  try {
+    expect(
+      (await client.execute("procedure_pseudo_code", { procedure: "last" })).ok,
+    ).toBe(false);
+  } finally {
+    await client.close();
+  }
+});
+it("does not run an unavailable command or a cancelled lookup", async () => {
+  const mock = mockEngine();
+  expect(new ZwordProvider("").inspectAvailability().status).toBe(
+    "unavailable",
+  );
+  const client = await open();
+  try {
+    expect(
+      (
+        await client.execute(
+          "list_procedures",
+          {},
+          { signal: AbortSignal.abort() },
+        )
+      ).ok,
+    ).toBe(false);
+    expect(mock.calls).toEqual(["--version"]);
+  } finally {
+    await client.close();
+  }
+});
+it("cancels queued work without releasing the active command", async () => {
+  const mock = mockEngine();
+  const client = await open();
+  const gate = createDeferred<never>();
+  const started = createDeferred<void>();
+  vi.mocked(runner.runOwnedCommand).mockImplementationOnce(() => {
+    started.resolve();
+    return gate.promise;
+  });
+  const active = client.execute("list_procedures", {});
+  try {
+    await awaitAcknowledgement(started.promise, active, "Zword import");
+    const controller = new AbortController();
+    const waiting = client.execute(
+      "list_procedures",
+      {},
+      { signal: controller.signal },
+    );
+    controller.abort();
+    expect(await waiting).toMatchObject({
+      ok: false,
+      error: { _tag: "AnalysisCancelledError" },
+    });
+    const deadline = new AbortController();
+    vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(deadline.signal);
+    const expired = client.execute("list_procedures", {});
+    deadline.abort();
+    expect(await expired).toMatchObject({
+      ok: false,
+      error: { _tag: "AnalysisTimeoutError", timeoutMs: 120000 },
+    });
+    const retry = client.execute("list_procedures", {});
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(mock.calls).toEqual(["--version"]);
+    gate.reject(new Error("import failed"));
+    expect((await active).ok).toBe(false);
+    expect((await retry).ok).toBe(true);
+  } finally {
+    gate.reject(new Error("closed"));
+    await client.close();
+  }
+});
+it("retries discovery after output overflow without caching a failed inventory", async () => {
+  mockEngine();
+  const client = await open();
+  try {
+    vi.mocked(runner.runOwnedCommand).mockRejectedValueOnce(
+      new runner.OwnedCommandFailure(
+        "output-limit",
+        "limit",
+        ownedOutput("partial", "", { diagnosticTruncated: true }),
+      ),
+    );
+    expect(await client.execute("list_procedures", {})).toMatchObject({
+      ok: false,
+      error: {
+        _tag: "AnalysisResourceConstraintError",
+        capturedOutput: { stdout: "partial" },
+      },
+    });
+    expect((await client.execute("list_procedures", {})).ok).toBe(true);
+  } finally {
+    await client.close();
+  }
+});
+it("preserves version probe timeouts and diagnostics", async () => {
+  mockEngine();
+  vi.mocked(runner.runOwnedCommand).mockRejectedValueOnce(
+    new runner.OwnedCommandFailure(
+      "timeout",
+      "timeout",
+      ownedOutput("", "busy"),
+    ),
+  );
+  expect(await provider.resolveAnalysisProfile(target)).toMatchObject({
+    ok: false,
+    error: {
+      _tag: "AnalysisTimeoutError",
+      timeoutMs: 30000,
+      capturedOutput: { stderr: "busy" },
+    },
+  });
+});
+
+it("preserves typed failures from the command boundary", async () => {
+  mockEngine();
+  const failure = new AnalysisInputError("list_procedures", {
+    userMessage: "Invalid document.",
+  });
+  const client = await open();
+  try {
+    vi.mocked(runner.runOwnedCommand).mockRejectedValueOnce(failure);
+    const result = await client.execute("list_procedures", {});
+    if (result.ok) throw new Error("Expected a failed import");
+    expect(result.error).toBe(failure);
+  } finally {
+    await client.close();
+  }
+});
+
+it("retains failed probe cleanup until retry and accepts a later probe", async () => {
+  const local = new ZwordProvider(process.execPath);
+  const file = await failedInspectionDescriptor();
+  mockEngine();
+  vi.mocked(runner.runOwnedCommand).mockRejectedValueOnce(
+    new runner.OwnedCommandFailure("process", "probe failed", null, null, {
+      preparationFailure: file.failure,
+    }),
+  );
+  expect(await local.resolveAnalysisProfile(target)).toMatchObject({
+    ok: false,
+    error: { cleanupIncomplete: true },
+  });
+  expect(local.hasPendingOwnedResources()).toBe(true);
+  expect((await local.closeOwnedResources()).ok).toBe(false);
+  expect(local.hasPendingOwnedResources()).toBe(true);
+  file.allow();
+  expect((await local.closeOwnedResources()).ok).toBe(true);
+  expect(local.hasPendingOwnedResources()).toBe(false);
+  expect((await local.resolveAnalysisProfile(target)).ok).toBe(true);
+});
+
+it("keeps exit status and diagnostics on a failed import", async () => {
+  mockEngine();
+  const client = await open();
+  try {
+    vi.mocked(runner.runOwnedCommand).mockRejectedValueOnce(
+      new runner.OwnedCommandFailure(
+        "process",
+        "failed",
+        ownedOutput("", "invalid image", { exitCode: 7 }),
+      ),
+    );
+    expect(await client.execute("list_procedures", {})).toMatchObject({
+      ok: false,
+      error: { capturedOutput: { exit_code: 7, stderr: "invalid image" } },
+    });
+  } finally {
+    await client.close();
+  }
+});
